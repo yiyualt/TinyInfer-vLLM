@@ -40,6 +40,7 @@ class KVBlockPool:
         self.storage = weight.new_empty((config.num_hidden_layers, 2, num_blocks, block_size,
                                          config.num_key_value_heads, head_dim))
         self.instance = None
+        self.tier = None
         self._free = list(reversed(range(num_blocks)))
         self._tables: dict[int, list[int]] = {}
         self._refs = [0] * num_blocks
@@ -70,26 +71,58 @@ class KVBlockPool:
     def in_use(self, block):
         return self._refs[block] > 0
 
+    def _publish_block(self, key, block):
+        if self.instance is not None:
+            self.instance.publish(key, block)
+        self._index[key] = block
+        self._keys[block] = key
+
     def publish(self, req):
         """所有层的前向成功后才登记。此后共享块只读。"""
         for key, block in zip(req.prefix_keys, self._tables[req.request_id]):
             if key not in self._index:
-                if self.instance is not None:
-                    self.instance.publish(key, block)
-                self._index[key] = block
-                self._keys[block] = key
+                self._publish_block(key, block)
 
-    def _allocate(self):
+    def _allocate(self, incoming=None):
+        outgoing = None
         if self._free:
             block = self._free.pop()
         else:
-            block, _ = self._idle.popitem(last=False)
+            block = next(iter(self._idle))
+            outgoing = self._keys[block]
             if self.instance is not None:
                 self.instance.invalidate(block)
-            del self._index[self._keys[block]]
+            del self._idle[block]
+            del self._index[outgoing]
             self._keys[block] = None
+        if self.tier is not None and (outgoing is not None or incoming is not None):
+            try:
+                self.tier.exchange(block, outgoing=outgoing, incoming=incoming)
+            except BaseException:
+                # 失败时目标槽可能已被部分改写，不能保留旧索引。
+                self._free.append(block)
+                raise
         self._refs[block] = 1
         return block
+
+    def _restore_prefix(self, request_id, keys):
+        table = self._tables[request_id]
+        for key in keys[len(table):]:
+            # 一级前缀中间可能有缺口，补齐后仍可继续使用本卡已有的后续块。
+            if key in self._index:
+                block = self._index[key]
+                self._idle.pop(block, None)
+                self._refs[block] += 1
+                table.append(block)
+            elif key in self.tier:
+                if not self.num_free_blocks:
+                    raise MemoryError("本卡没有可用块接收二级缓存")
+                block = self._allocate(incoming=key)
+                table.append(block)
+                # 换入的是已经完成所有层计算的只读块，前向重试时也可复用。
+                self._publish_block(key, block)
+            else:
+                break
 
     def _trim(self, request_id, keep):
         table = self._tables.get(request_id)
@@ -109,7 +142,7 @@ class KVBlockPool:
         self._trim(request_id, 0)
 
     @contextmanager
-    def reserve_step(self, lengths: dict[int, int], hits=None):
+    def reserve_step(self, lengths: dict[int, int], hits=None, prefix_keys=None):
         """先固定所有命中块，再分配私有块。失败时撤销本轮引用和分配。"""
         original = {rid: len(self._tables.get(rid, ())) for rid in lengths}
         try:
@@ -119,6 +152,11 @@ class KVBlockPool:
                     self._idle.pop(block, None)
                     self._refs[block] += 1
                     table.append(block)
+            # 先恢复命中块，再为未命中的 token 分配空间，避免换出时挤掉待取的块。
+            prefix_counts = {}
+            for rid, keys in (prefix_keys or {}).items():
+                self._restore_prefix(rid, keys)
+                prefix_counts[rid] = len(self._tables[rid])
             for request_id, length in lengths.items():
                 table = self._tables.setdefault(request_id, [])
                 needed = self.blocks_for(length) - len(table)
@@ -127,7 +165,7 @@ class KVBlockPool:
                 if needed > self.num_free_blocks:
                     raise MemoryError("本轮需要的 KV 块数超过可用块数")
                 table.extend(self._allocate() for _ in range(needed))
-            yield
+            yield prefix_counts
         except BaseException:
             for request_id, keep in reversed(original.items()):
                 self._trim(request_id, keep)
@@ -225,7 +263,7 @@ class Request:
 
 class Scheduler:
     def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
-                 prefix_cache=True, kv_directory=None, instance_id=None, model_id=None):
+                 prefix_cache=True, kv_directory=None, instance_id=None, model_id=None, cache_tier=None):
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
         self.model = model.eval()
@@ -235,6 +273,15 @@ class Scheduler:
             if not prefix_cache:
                 raise ValueError("跨实例读取需要开启前缀缓存")
             self.pool.instance = kv_directory.register(instance_id, model_id, self.pool.storage)
+        if cache_tier is not None:
+            if not prefix_cache:
+                raise ValueError("二级缓存需要开启前缀缓存")
+            try:
+                cache_tier.bind(self.pool.storage)
+            except BaseException:
+                self.disconnect()
+                raise
+            self.pool.tier = cache_tier
         self.remote_prompt_tokens = 0
         self.max_batch_size = max_batch_size
         self.prefix_cache = prefix_cache
@@ -316,13 +363,14 @@ class Scheduler:
 
         lengths = {req.request_id: req.input_length for req in self._running + new}
         survivors = []
-        prefix_lengths = [len(hits[req.request_id]) * self.pool.block_size for req in new]
+        tier_keys = {req.request_id: req.prefix_keys for req in new} if self.pool.tier is not None else None
         remote_tokens = 0
-        with self.pool.reserve_step(lengths, hits):
+        with self.pool.reserve_step(lengths, hits, tier_keys) as counts:
+            prefix_lengths = [counts.get(rid, len(blocks)) * self.pool.block_size for rid, blocks in hits.items()]
             if self.pool.instance is not None:
                 # 本地命中块已被固定，只把远端副本读入本轮预留的私有块。
                 for row, req in enumerate(new):
-                    start = len(hits[req.request_id])
+                    start = prefix_lengths[row] // self.pool.block_size
                     keys = req.prefix_keys[start:]
                     if keys:
                         targets = self.pool.block_table(req.request_id)[start:len(req.prefix_keys)]
