@@ -78,6 +78,18 @@ class BlockTests(unittest.TestCase):
         self.assertEqual(pool.num_free_blocks, 6)
         self.assertEqual(pool.storage.data_ptr(), address)
 
+    def test_sampler_controls_prefill_decode_and_eos(self):
+        calls = []
+
+        def sample(logits):
+            calls.append(logits.argmax(-1).tolist())
+            return torch.tensor([7, 9] if len(calls) == 1 else [9], device=logits.device)
+
+        answers = generate_batch(self.model, self.tokenizer, ["1", "4"], 3,
+                                 max_batch_size=2, block_size=2, num_blocks=4, sampler=sample)
+        self.assertEqual(calls, [[2, 5], [8]])
+        self.assertEqual(answers, ["7", ""])
+
     def test_capacity_wait_and_eos_release(self):
         engine = self.scheduler(2)
         a = engine.add_request("1 2", 3)

@@ -123,7 +123,7 @@ class BatchKVCache(Cache):
 
 
 @torch.inference_mode()
-def forward_batch(model, requests, pool, pad_id, *, prefill):
+def forward_batch(model, requests, pool, pad_id, *, prefill, sampler=None):
     cache = BatchKVCache(pool, requests, prefill)
     if prefill:
         inputs = [[pad_id] * (cache.width - len(req.prompt_ids)) + req.prompt_ids for req in requests]
@@ -135,7 +135,12 @@ def forward_batch(model, requests, pool, pad_id, *, prefill):
         input_ids=torch.tensor(inputs, device=pool.storage.device), attention_mask=cache.mask,
         position_ids=positions, past_key_values=cache, use_cache=True, logits_to_keep=1,
     )
-    return output.logits[:, -1].argmax(dim=-1).tolist()
+    logits = output.logits[:, -1]
+    # 可选采样器只负责选 token，EOS 与 KV 回收仍由调度器处理。
+    tokens = logits.argmax(dim=-1) if sampler is None else sampler(logits)
+    if tokens.shape != (len(requests),) or tokens.dtype not in (torch.int32, torch.int64):
+        raise ValueError("采样器应为每条请求返回一个整数 token ID")
+    return tokens.tolist()
 
 
 @dataclass
@@ -152,10 +157,11 @@ class Request:
 
 
 class Scheduler:
-    def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256):
+    def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256, sampler=None):
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
         self.model = model.eval()
+        self.sampler = sampler
         self.tokenizer = tokenizer
         self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks)
         self.max_batch_size = max_batch_size
@@ -211,7 +217,8 @@ class Scheduler:
             for group, prefill in ((self._running, False), (new, True)):
                 if not group:
                     continue
-                tokens = forward_batch(self.model, group, self.pool, self.pad_id, prefill=prefill)
+                tokens = forward_batch(self.model, group, self.pool, self.pad_id, prefill=prefill,
+                                       sampler=self.sampler)
                 for req, token in zip(group, tokens):
                     eos = token in self.stop_ids
                     if eos or len(req.output_ids) + 1 == req.max_new_tokens:
@@ -233,12 +240,13 @@ class Scheduler:
 
 
 def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 32,
-                   *, max_batch_size=4, block_size=16, num_blocks=256) -> list[str]:
+                   *, max_batch_size=4, block_size=16, num_blocks=256, sampler=None) -> list[str]:
     if isinstance(prompts, str):
         raise TypeError("prompts 应为字符串列表")
     if max_new_tokens < 0:
         raise ValueError("max_new_tokens 必须大于或等于 0")
-    scheduler = Scheduler(model, tokenizer, max_batch_size, block_size=block_size, num_blocks=num_blocks)
+    scheduler = Scheduler(model, tokenizer, max_batch_size, block_size=block_size, num_blocks=num_blocks,
+                          sampler=sampler)
     ids = [scheduler.add_request(prompt, max_new_tokens) for prompt in prompts]
     answers = {}
     while scheduler.has_work:
@@ -247,9 +255,9 @@ def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 3
 
 
 def generate(model, tokenizer, prompt: str, max_new_tokens: int = 32, *,
-             block_size=16, num_blocks=256) -> str:
+             block_size=16, num_blocks=256, sampler=None) -> str:
     return generate_batch(model, tokenizer, [prompt], max_new_tokens,
-                          block_size=block_size, num_blocks=num_blocks)[0]
+                          block_size=block_size, num_blocks=num_blocks, sampler=sampler)[0]
 
 
 def main():
