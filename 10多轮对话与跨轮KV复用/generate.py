@@ -39,6 +39,7 @@ class KVBlockPool:
         # [模型层, K/V, 物理块编号, 块内位置, KV 头, 头维度]
         self.storage = weight.new_empty((config.num_hidden_layers, 2, num_blocks, block_size,
                                          config.num_key_value_heads, head_dim))
+        self.instance = None
         self._free = list(reversed(range(num_blocks)))
         self._tables: dict[int, list[int]] = {}
         self._refs = [0] * num_blocks
@@ -70,10 +71,10 @@ class KVBlockPool:
         return self._refs[block] > 0
 
     def publish(self, span):
-        """只发布本段新算满的提示词块；下一轮才能命中。"""
+        """本轮成功后登记远端取回的完整块和本段新算满的块。"""
         req = span.request
         stop = min(span.end // self.block_size, len(req.prefix_keys))
-        first = span.cached // self.block_size
+        first = (span.cached - span.imported) // self.block_size
         self._index_blocks(req.request_id, first, req.prefix_keys[first:stop])
 
     def publish_answer(self, req):
@@ -89,6 +90,8 @@ class KVBlockPool:
         for index, key in enumerate(keys, first):
             if key not in self._index:
                 block = self._tables[request_id][index]
+                if self.instance is not None:
+                    self.instance.publish(key, block)
                 self._index[key] = block
                 self._keys[block] = key
 
@@ -96,7 +99,10 @@ class KVBlockPool:
         if self._free:
             block = self._free.pop()
         else:
-            block, _ = self._idle.popitem(last=False)
+            block = next(iter(self._idle))
+            if self.instance is not None:
+                self.instance.invalidate(block)
+            del self._idle[block]
             del self._index[self._keys[block]]
             self._keys[block] = None
         self._refs[block] = 1
@@ -115,6 +121,21 @@ class KVBlockPool:
             del table[keep:]
             if not table:
                 del self._tables[request_id]
+
+    def fetch_prefix(self, span, local_blocks, budget):
+        """预留后重新确认命中范围；远端发生淘汰时只计算本轮预算内的后缀。"""
+        req = span.request
+        stop = span.cached // self.block_size
+        if local_blocks == stop:
+            return span
+        keys = req.prefix_keys[local_blocks:stop]
+        targets = self._tables[req.request_id][local_blocks:stop]
+        copied = self.instance.fetch(keys, targets)
+        cached = (local_blocks + copied) * self.block_size
+        end = min(span.end, cached + budget) if budget else span.end
+        if end < span.end:
+            self._trim(req.request_id, self.blocks_for(end))
+        return TokenSpan(req, cached, end, imported=copied * self.block_size)
 
     def release(self, request_id: int):
         self._trim(request_id, 0)
@@ -149,6 +170,9 @@ class KVBlockPool:
 class Conversation:
     messages: list[dict[str, str]] = field(default_factory=list)
     pending_user: str | None = None
+
+    def cancel(self):
+        self.pending_user = None
 
     def finish(self, answer):
         self.messages.extend(({"role": "user", "content": self.pending_user},
@@ -185,6 +209,7 @@ class TokenSpan:
     request: Request
     cached: int
     end: int
+    imported: int = 0  # 本轮从另一实例复制的 token 数
 
     @property
     def start(self):
@@ -275,7 +300,8 @@ def forward_batch(model, spans, pool, pad_id, *, prefill):
 
 class Scheduler:
     def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
-                 prefix_cache=True, prefill_chunk_size=256):
+                 prefix_cache=True, prefill_chunk_size=256, conversation_cache=None,
+                 instance_id=None, model_id=None):
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
         if prefill_chunk_size < 0:
@@ -283,6 +309,15 @@ class Scheduler:
         self.model = model.eval()
         self.tokenizer = tokenizer
         self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks)
+        self.conversation_cache = conversation_cache
+        self.model_id = model_id
+        self.remote_prompt_tokens = 0
+        if conversation_cache is not None:
+            if not model_id:
+                raise ValueError("共享会话必须指定模型版本")
+            if prefix_cache:
+                self.pool.instance = conversation_cache.directory.register(
+                    instance_id, model_id, self.pool.storage)
         self.max_batch_size = max_batch_size
         self.prefill_chunk_size = prefill_chunk_size
         self.prefill_rounds = 0
@@ -307,7 +342,8 @@ class Scheduler:
     def _chat_ids(self, history, message):
         messages = [*history, {"role": "user", "content": message}]
         if getattr(self.tokenizer, "chat_template", None):
-            return self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+            encoded = self.tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+            return getattr(encoded, "input_ids", encoded)
         # 基座模型没有 chat template 时使用固定角色标记，整段只 tokenize 一次。
         transcript = "".join(f"{m['role']}: {m['content']}\n" for m in messages)
         return self.tokenizer.encode(transcript + "assistant: ")
@@ -334,20 +370,28 @@ class Scheduler:
         if not isinstance(message, str):
             raise TypeError("message 应为字符串")
         with self._lock:
-            chat = self._conversations.get(conversation_id)
-            if chat is None:
-                chat = Conversation()
-            if chat.pending_user is not None:
-                raise ValueError("该对话的上一轮仍在进行")
-            req = self._make_request(message, max_new_tokens, chat)
-            chat.pending_user = message
-            self._conversations[conversation_id] = chat
+            if self.conversation_cache is not None:
+                chat = self.conversation_cache.begin_turn(self.model_id, conversation_id, message)
+                try:
+                    req = self._make_request(message, max_new_tokens, chat)
+                except BaseException:
+                    chat.cancel()
+                    raise
+            else:
+                chat = self._conversations.get(conversation_id) or Conversation()
+                if chat.pending_user is not None:
+                    raise ValueError("该对话的上一轮仍在进行")
+                req = self._make_request(message, max_new_tokens, chat)
+                chat.pending_user = message
+                self._conversations[conversation_id] = chat
             self._waiting.append(req)
             return req.request_id
 
     def close_conversation(self, conversation_id: str) -> bool:
         """清除已结束对话的消息。闲置 KV 块由块池按需淘汰。"""
         with self._lock:
+            if self.conversation_cache is not None:
+                return self.conversation_cache.close_conversation(self.model_id, conversation_id)
             chat = self._conversations.get(conversation_id)
             if chat is None:
                 return False
@@ -355,6 +399,15 @@ class Scheduler:
                 raise ValueError("请先完成或取消该对话正在进行的请求")
             del self._conversations[conversation_id]
             return True
+
+    def disconnect(self):
+        """注销这张卡上的 KV 副本，其他实例仍可通过已提交历史继续对话。"""
+        with self._lock:
+            if self._waiting or self._running:
+                raise ValueError("请先完成或取消当前请求")
+            if self.pool.instance is not None:
+                self.pool.instance.close()
+                self.pool.instance = None
 
     def add_request(self, prompt, max_new_tokens=32):
         with self._lock:
@@ -372,7 +425,7 @@ class Scheduler:
                         queue.remove(req)
                         self.pool.release(request_id)
                         if req.conversation is not None:
-                            req.conversation.pending_user = None  # 部分回答仍交付给调用方，本轮不写入历史。
+                            req.conversation.cancel()  # 部分回答仍交付给调用方，本轮不写入历史。
                         self._cancelled.append(StreamEvent(request_id, finish_reason="cancelled", text=text))
                         return True
             return False
@@ -461,7 +514,10 @@ class Scheduler:
             for req in prefilling:
                 cached = req.prompt_done
                 if req.request_id in hits:
-                    cached = len(hits[req.request_id]) * self.pool.block_size
+                    blocks = len(hits[req.request_id])
+                    if self.pool.instance is not None:
+                        blocks += self.pool.instance.prefix_length(req.prefix_keys[blocks:])
+                    cached = blocks * self.pool.block_size
                 end = len(req.prompt_ids)
                 if self.prefill_chunk_size:
                     end = min(end, cached + per_row)
@@ -470,10 +526,18 @@ class Scheduler:
         lengths = {s.request.request_id: s.end for s in decode + chunks}
         next_tokens = []
         with self.pool.reserve_step(lengths, hits):
+            if self.pool.instance is not None:
+                for i, span in enumerate(chunks):
+                    rid = span.request.request_id
+                    if rid in hits:
+                        chunks[i] = self.pool.fetch_prefix(span, len(hits[rid]), per_row)
             for spans, prefill in ((decode, False), (chunks, True)):
                 if not spans:
                     continue
                 predictions = forward_batch(self.model, spans, self.pool, self.pad_id, prefill=prefill)
+                if self.pool.instance is not None and prefill and not predictions:
+                    # 中间段没有输出 token 触发同步。所有层写完后才能向另一张卡发布。
+                    torch.cuda.current_stream(self.pool.storage.device).synchronize()
                 for req, token in predictions:
                     reason = None
                     ids = req.output_ids
@@ -493,6 +557,7 @@ class Scheduler:
         # 全轮成功后才推进游标和发布块；失败重试从原位置重写未提交的 KV。
         for span in chunks:
             self.pool.publish(span)
+            self.remote_prompt_tokens += span.imported
             if span.request.request_id in hits:
                 self.skipped_prompt_tokens += span.start
             self.prefill_tokens += span.end - span.start
