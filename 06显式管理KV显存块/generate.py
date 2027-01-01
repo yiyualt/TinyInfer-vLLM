@@ -106,20 +106,29 @@ class BatchKVCache(Cache):
         return self.width, 0
 
     def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
-        # 将 [物理块编号, 块内位置] 合为一个槽号。flatten 返回原显存的视图。
-        keys, values = self.pool.storage[layer_idx]
-        keys, values = keys.flatten(0, 1), values.flatten(0, 1)
-        for store, states in ((keys, key_states), (values, value_states)):
-            if self.prefill:
-                new = states.transpose(1, 2)[self.rows, self.cols]
-            else:
-                new = states[:, :, 0, :]
-            store.index_copy_(0, self.write_slots, new)
-
         if self.prefill:
-            return key_states, value_states
-        # Transformers 的注意力接口接受稠密 KV，只在计算当前层时按块表取出。
-        return keys[self.slots].transpose(1, 2), values[self.slots].transpose(1, 2)
+            new_keys = key_states.transpose(1, 2)[self.rows, self.cols]
+            new_values = value_states.transpose(1, 2)[self.rows, self.cols]
+        else:
+            new_keys, new_values = key_states[:, :, 0, :], value_states[:, :, 0, :]
+
+        if hasattr(self.pool, "put"):
+            self.pool.put(layer_idx, self.write_slots, new_keys, new_values)
+            if self.prefill:
+                return key_states, value_states
+            keys, values = self.pool.get(layer_idx, self.slots)
+        else:
+            # 原始显存池直接按物理槽号读写，flatten 返回原显存的视图。
+            keys, values = self.pool.storage[layer_idx]
+            keys, values = keys.flatten(0, 1), values.flatten(0, 1)
+            keys.index_copy_(0, self.write_slots, new_keys)
+            values.index_copy_(0, self.write_slots, new_values)
+            if self.prefill:
+                return key_states, value_states
+            keys, values = keys[self.slots], values[self.slots]
+
+        # Transformers 的注意力接口需要 [批次, KV 头, 序列长度, 头维度]。
+        return keys.transpose(1, 2), values.transpose(1, 2)
 
 
 @torch.inference_mode()
@@ -157,13 +166,14 @@ class Request:
 
 
 class Scheduler:
-    def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256, sampler=None):
+    def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
+                 sampler=None, pool_factory=KVBlockPool):
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
         self.model = model.eval()
         self.sampler = sampler
         self.tokenizer = tokenizer
-        self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks)
+        self.pool = pool_factory(model, block_size=block_size, num_blocks=num_blocks)
         self.max_batch_size = max_batch_size
         eos = model.generation_config.eos_token_id
         if eos is None:
@@ -240,13 +250,14 @@ class Scheduler:
 
 
 def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 32,
-                   *, max_batch_size=4, block_size=16, num_blocks=256, sampler=None) -> list[str]:
+                   *, max_batch_size=4, block_size=16, num_blocks=256, sampler=None,
+                   pool_factory=KVBlockPool) -> list[str]:
     if isinstance(prompts, str):
         raise TypeError("prompts 应为字符串列表")
     if max_new_tokens < 0:
         raise ValueError("max_new_tokens 必须大于或等于 0")
     scheduler = Scheduler(model, tokenizer, max_batch_size, block_size=block_size, num_blocks=num_blocks,
-                          sampler=sampler)
+                          sampler=sampler, pool_factory=pool_factory)
     ids = [scheduler.add_request(prompt, max_new_tokens) for prompt in prompts]
     answers = {}
     while scheduler.has_work:
@@ -255,9 +266,10 @@ def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 3
 
 
 def generate(model, tokenizer, prompt: str, max_new_tokens: int = 32, *,
-             block_size=16, num_blocks=256, sampler=None) -> str:
+             block_size=16, num_blocks=256, sampler=None, pool_factory=KVBlockPool) -> str:
     return generate_batch(model, tokenizer, [prompt], max_new_tokens,
-                          block_size=block_size, num_blocks=num_blocks, sampler=sampler)[0]
+                          block_size=block_size, num_blocks=num_blocks, sampler=sampler,
+                          pool_factory=pool_factory)[0]
 
 
 def main():
@@ -270,12 +282,18 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--block-size", type=int, default=16, help="一个物理块可容纳的 token 数")
     parser.add_argument("--num-blocks", type=int, default=256, help="KV 池中的物理块总数")
+    parser.add_argument("--kv-backend", choices=["default", "mooncake"], default="default")
     args = parser.parse_args()
+    pool_factory = KVBlockPool
+    if args.kv_backend == "mooncake":
+        from tinymooncake import TinyMooncakeStore
+        pool_factory = TinyMooncakeStore
+
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype="auto").to("cuda")
     answers = generate_batch(model, tokenizer, args.prompt, args.max_new_tokens,
                              max_batch_size=args.max_batch_size, block_size=args.block_size,
-                             num_blocks=args.num_blocks)
+                             num_blocks=args.num_blocks, pool_factory=pool_factory)
     for index, (prompt, answer) in enumerate(zip(args.prompt, answers), start=1):
         print(f"[{index}] {prompt}{answer}")
 
