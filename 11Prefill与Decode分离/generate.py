@@ -3,7 +3,7 @@
 import argparse
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from itertools import count
@@ -311,7 +311,7 @@ def forward_batch(model, spans, pool, pad_id, *, prefill):
 
 class Scheduler:
     def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
-                 prefix_cache=True, prefill_chunk_size=256, decode_model=None):
+                 prefix_cache=True, prefill_chunk_size=256, decode_model=None, transfer_engine=None):
         """model 负责 prefill。分离模式的 decode_model 必须从同一权重加载。"""
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
@@ -322,6 +322,9 @@ class Scheduler:
         self.tokenizer = tokenizer
         self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks, decode_model=self.decode_model)
         self.split = self.pool.storage is not self.pool.decode_storage
+        if transfer_engine is not None and not self.split:
+            raise ValueError("异步 KV 传输需要两张不同的 CUDA 卡")
+        self.transfer_engine = transfer_engine
         self._prefill_worker = None
         self.handoff_requests = 0
         self.handoff_tokens = 0
@@ -498,18 +501,61 @@ class Scheduler:
                 # 中间 prefill 段可能没有 CPU 输出，也要等 KV 写完才能交接或回滚。
                 torch.cuda.current_stream(device).synchronize()
 
-    def _predict(self, decode, chunks):
+    def _finish_reason(self, req, token):
+        if token in self.stop_ids:
+            return "stop"
+        if len(req.output_ids) + 1 == req.max_new_tokens:
+            return "length"
+        return None
+
+    def _handoff_async(self, spans, results, prefill, other, pending):
+        # forward_batch 只为本轮有输出的请求返回 token，中间 prefill 段不交接。
+        ends = {span.request.request_id: span.end for span in spans}
+        batch = []
+        for req, token in results:
+            reason = self._finish_reason(req, token)
+            end = ends[req.request_id]
+            if prefill and reason is None:
+                start = 0
+            elif not prefill and reason and self.prefix_cache and req.conversation is not None:
+                start = len(req.prompt_ids)
+                end -= end % self.pool.block_size
+            else:
+                continue
+            if start < end:
+                batch.append((self.pool.block_table(req.request_id), start, end))
+        if not batch:
+            return
+
+        src, dst = self.pool.storage, self.pool.decode_storage
+        if not prefill:
+            src, dst = dst, src
+        # 另一阶段正在使用的共享前缀在目标卡上已有有效副本，不能并发覆盖。
+        busy = {block for span in other for block in self.pool.block_table(span.request.request_id)}
+        handle = self.transfer_engine.transfer_async(
+            src, dst, batch, exclude_blocks=busy, destination_ready=bool(other))
+        pending.callback(handle.wait)
+
+    def _predict(self, decode, chunks, sends, returns):
+        def run(spans, prefill):
+            results = self._run_phase(spans, prefill)
+            if self.transfer_engine is not None and results:
+                # 任一阶段完成即可发起传输，另一张卡可以继续计算独立请求。
+                self._handoff_async(spans, results, prefill, decode if prefill else chunks,
+                                    sends if prefill else returns)
+            return results
+
         if self.split and decode and chunks:
             # 两个批次使用不同的模型副本和 KV 显存，锁内的块表在前向期间只读。
             if self._prefill_worker is None:
                 self._prefill_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prefill")
-            prefill = self._prefill_worker.submit(self._run_phase, chunks, True)
+            prefill = self._prefill_worker.submit(run, chunks, True)
             try:
-                decoded = self._run_phase(decode, False)
+                decoded = run(decode, False)
             finally:
                 wait([prefill])  # 即使 decode 失败，也要等 prefill 停止写 KV 才能回滚。
             return decoded + prefill.result()
-        return self._run_phase(decode, False) + self._run_phase(chunks, True)
+        return run(decode, False) + run(chunks, True)
 
     def _advance(self):
         """推进两个阶段，交接成功后一起提交这一轮的输出和 KV 所有权。"""
@@ -542,17 +588,17 @@ class Scheduler:
         lengths = {s.request.request_id: s.end for s in decode + chunks}
         next_tokens = []
         handoffs = []
-        with self.pool.reserve_step(lengths, hits):
-            for req, token in self._predict(decode, chunks):
-                reason = None
+        # 每个方向独立登记完成事件。成功提交或失败回滚前，都要先等在途复制结束。
+        with self.pool.reserve_step(lengths, hits), ExitStack() as sends, ExitStack() as returns:
+            for req, token in self._predict(decode, chunks, sends, returns):
+                reason = self._finish_reason(req, token)
                 ids = req.output_ids
-                if token in self.stop_ids:
-                    token, reason = None, "stop"
+                if reason == "stop":
+                    token = None
                 else:
                     next_tokens.append((req, token))
-                    if len(ids) + 1 == req.max_new_tokens:
+                    if reason == "length":
                         ids = [*ids, token]
-                        reason = "length"
                 text = None
                 if reason is not None:
                     text = self.tokenizer.decode(ids, skip_special_tokens=True)
@@ -563,8 +609,10 @@ class Scheduler:
                 for span in chunks:
                     req = span.request
                     if span.end == len(req.prompt_ids) and req.request_id not in finished:
-                        self.pool.transfer(req.request_id, 0, span.end, to_decode=True)
+                        if self.transfer_engine is None:
+                            self.pool.transfer(req.request_id, 0, span.end, to_decode=True)
                         handoffs.append(span.end)
+            if self.split and self.transfer_engine is None:
                 # 跨轮复用的索引在 P 侧。只回传回答中已写入、且可发布为整块的部分。
                 for span in decode:
                     req = span.request
@@ -616,18 +664,21 @@ class Scheduler:
 
 def generate_batch(model, tokenizer, prompts: list[str], max_new_tokens: int = 32,
                    *, max_batch_size=4, block_size=16, num_blocks=256, prefix_cache=True,
-                   prefill_chunk_size=256, decode_model=None) -> list[str]:
+                   prefill_chunk_size=256, decode_model=None, transfer_engine=None) -> list[str]:
     scheduler = Scheduler(model, tokenizer, max_batch_size, block_size=block_size,
                           num_blocks=num_blocks, prefix_cache=prefix_cache,
-                          prefill_chunk_size=prefill_chunk_size, decode_model=decode_model)
+                          prefill_chunk_size=prefill_chunk_size, decode_model=decode_model,
+                          transfer_engine=transfer_engine)
     return scheduler.generate_batch(prompts, max_new_tokens)
 
 
 def generate(model, tokenizer, prompt: str, max_new_tokens: int = 32, *,
-             block_size=16, num_blocks=256, prefix_cache=True, prefill_chunk_size=256, decode_model=None) -> str:
+             block_size=16, num_blocks=256, prefix_cache=True, prefill_chunk_size=256,
+             decode_model=None, transfer_engine=None) -> str:
     return generate_batch(model, tokenizer, [prompt], max_new_tokens,
                           block_size=block_size, num_blocks=num_blocks, prefix_cache=prefix_cache,
-                          prefill_chunk_size=prefill_chunk_size, decode_model=decode_model)[0]
+                          prefill_chunk_size=prefill_chunk_size, decode_model=decode_model,
+                          transfer_engine=transfer_engine)[0]
 
 
 def text_deltas(events, tokenizer):
@@ -698,6 +749,7 @@ def main():
     parser.add_argument("--model", required=True)
     parser.add_argument("--prefill-device", type=int, default=0, metavar="N", help="prefill 的 CUDA 设备编号")
     parser.add_argument("--decode-device", type=int, default=1, metavar="N", help="decode 的 CUDA 设备编号；同卡为单卡模式")
+    parser.add_argument("--transfer-backend", choices=["default", "mooncake"], default="default")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--prompt", action="append", help="每个 prompt 作为独立的请求")
     inputs.add_argument("--turn", action="append", help="依次提交同一对话的用户消息，每轮使用之前的历史")
@@ -717,6 +769,12 @@ def main():
     for index in (args.prefill_device, args.decode_device):
         if not 0 <= index < torch.cuda.device_count():
             parser.error(f"CUDA 设备 {index} 不可用，可见设备数为 {torch.cuda.device_count()}")
+    transfer_engine = None
+    if args.transfer_backend == "mooncake":
+        if args.prefill_device == args.decode_device:
+            parser.error("mooncake 传输需要两张不同的 CUDA 卡")
+        from tinymooncake import TransferEngine
+        transfer_engine = TransferEngine()
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype="auto").to(f"cuda:{args.prefill_device}")
     decode_model = model
@@ -724,7 +782,8 @@ def main():
         decode_model = AutoModelForCausalLM.from_pretrained(args.model, dtype="auto").to(f"cuda:{args.decode_device}")
     scheduler = Scheduler(model, tokenizer, args.max_batch_size, block_size=args.block_size,
                           num_blocks=args.num_blocks, prefix_cache=not args.no_prefix_cache,
-                          prefill_chunk_size=args.prefill_chunk_size, decode_model=decode_model)
+                          prefill_chunk_size=args.prefill_chunk_size, decode_model=decode_model,
+                          transfer_engine=transfer_engine)
     if args.turn:
         print_turns(scheduler, args.turn, args.max_new_tokens, args.stream, args.cancel_after)
     elif args.stream:
