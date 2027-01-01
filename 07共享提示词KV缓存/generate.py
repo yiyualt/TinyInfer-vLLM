@@ -39,6 +39,7 @@ class KVBlockPool:
         # [模型层, K/V, 物理块编号, 块内位置, KV 头, 头维度]
         self.storage = weight.new_empty((config.num_hidden_layers, 2, num_blocks, block_size,
                                          config.num_key_value_heads, head_dim))
+        self.instance = None
         self._free = list(reversed(range(num_blocks)))
         self._tables: dict[int, list[int]] = {}
         self._refs = [0] * num_blocks
@@ -73,6 +74,8 @@ class KVBlockPool:
         """所有层的前向成功后才登记。此后共享块只读。"""
         for key, block in zip(req.prefix_keys, self._tables[req.request_id]):
             if key not in self._index:
+                if self.instance is not None:
+                    self.instance.publish(key, block)
                 self._index[key] = block
                 self._keys[block] = key
 
@@ -81,6 +84,8 @@ class KVBlockPool:
             block = self._free.pop()
         else:
             block, _ = self._idle.popitem(last=False)
+            if self.instance is not None:
+                self.instance.invalidate(block)
             del self._index[self._keys[block]]
             self._keys[block] = None
         self._refs[block] = 1
@@ -220,12 +225,17 @@ class Request:
 
 class Scheduler:
     def __init__(self, model, tokenizer, max_batch_size=4, *, block_size=16, num_blocks=256,
-                 prefix_cache=True):
+                 prefix_cache=True, kv_directory=None, instance_id=None, model_id=None):
         if max_batch_size < 1:
             raise ValueError("max_batch_size 至少为 1")
         self.model = model.eval()
         self.tokenizer = tokenizer
         self.pool = KVBlockPool(model, block_size=block_size, num_blocks=num_blocks)
+        if kv_directory is not None:
+            if not prefix_cache:
+                raise ValueError("跨实例读取需要开启前缀缓存")
+            self.pool.instance = kv_directory.register(instance_id, model_id, self.pool.storage)
+        self.remote_prompt_tokens = 0
         self.max_batch_size = max_batch_size
         self.prefix_cache = prefix_cache
         self.prefill_tokens = 0
@@ -241,6 +251,12 @@ class Scheduler:
         self._ids = count()
         self._waiting: deque[Request] = deque()
         self._running: list[Request] = []
+
+    def disconnect(self):
+        """从共享目录注销本实例，保留本地缓存。只在调度轮次之间调用。"""
+        if self.pool.instance is not None:
+            self.pool.instance.close()
+            self.pool.instance = None
 
     def _make_request(self, prompt, max_new_tokens):
         if max_new_tokens < 0:
@@ -301,7 +317,18 @@ class Scheduler:
         lengths = {req.request_id: req.input_length for req in self._running + new}
         survivors = []
         prefix_lengths = [len(hits[req.request_id]) * self.pool.block_size for req in new]
+        remote_tokens = 0
         with self.pool.reserve_step(lengths, hits):
+            if self.pool.instance is not None:
+                # 本地命中块已被固定，只把远端副本读入本轮预留的私有块。
+                for row, req in enumerate(new):
+                    start = len(hits[req.request_id])
+                    keys = req.prefix_keys[start:]
+                    if keys:
+                        targets = self.pool.block_table(req.request_id)[start:len(req.prefix_keys)]
+                        copied = self.pool.instance.fetch(keys, targets) * self.pool.block_size
+                        prefix_lengths[row] += copied
+                        remote_tokens += copied
             for group, prefixes in ((self._running, None), (new, prefix_lengths)):
                 if not group:
                     continue
@@ -315,6 +342,7 @@ class Scheduler:
                         survivors.append((req, token))
 
         # 所有前向和文本解码都成功后发布，失败的轮次不会留下部分初始化的命中项。
+        self.remote_prompt_tokens += remote_tokens
         for req, hit in zip(new, prefix_lengths):
             self.pool.publish(req)
             skipped = min(hit, len(req.prompt_ids) - 1)
